@@ -5,33 +5,6 @@ import { connectToDatabase, getCollections } from '@/lib/db';
 import { extractTextFromPDF } from '@/lib/pdf';
 import { extractQuestionsFromPaper } from '@/lib/ai';
 import { ObjectId } from 'mongodb';
-import formidable from 'formidable';
-import fs from 'fs';
-import path from 'path';
-
-export const config = {
-  api: {
-    bodyParser: false,
-  },
-};
-
-async function parseForm(req: NextRequest): Promise<{ fields: formidable.Fields; files: formidable.Files }> {
-  const form = formidable({
-    maxFileSize: 10 * 1024 * 1024, // 10MB
-    filter: ({ mimetype }) => mimetype === 'application/pdf',
-  });
-
-  const buffer = Buffer.from(await req.arrayBuffer());
-  const tmpDir = path.join(process.cwd(), 'tmp');
-  if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
-
-  return new Promise((resolve, reject) => {
-    form.parse({ ...req, body: buffer } as any, (err, fields, files) => {
-      if (err) reject(err);
-      else resolve({ fields, files });
-    });
-  });
-}
 
 export async function POST(request: NextRequest) {
   try {
@@ -40,31 +13,41 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const { fields, files } = await parseForm(request);
-    const type = Array.isArray(fields.type) ? fields.type[0] : fields.type;
-    const questionPaperId = Array.isArray(fields.questionPaperId) ? fields.questionPaperId[0] : fields.questionPaperId;
-    const title = Array.isArray(fields.title) ? fields.title[0] : fields.title;
+    const formData = await request.formData();
 
-    const file = Array.isArray(files.file) ? files.file[0] : files.file;
+    const type = formData.get('type') as string;
+    const questionPaperId = formData.get('questionPaperId') as string;
+    const title = formData.get('title') as string;
+    const file = formData.get('file') as File | null;
+
     if (!file) {
       return NextResponse.json({ error: 'No file uploaded' }, { status: 400 });
     }
 
-    const fileBuffer = fs.readFileSync(file.filepath);
+    if (file.type !== 'application/pdf') {
+      return NextResponse.json({ error: 'Only PDF files are allowed' }, { status: 400 });
+    }
+
+    if (file.size > 10 * 1024 * 1024) {
+      return NextResponse.json({ error: 'File size exceeds 10MB limit' }, { status: 400 });
+    }
+
+    const arrayBuffer = await file.arrayBuffer();
+    const fileBuffer = Buffer.from(arrayBuffer);
+
     const extractedText = await extractTextFromPDF(fileBuffer);
 
     const { db } = await connectToDatabase();
     const { questionPapers, submissions } = getCollections(db);
 
     if (type === 'questionPaper') {
-      // Extract questions using AI
       const questions = await extractQuestionsFromPaper(extractedText);
 
       const result = await questionPapers.insertOne({
         title: title || 'Untitled Paper',
         description: '',
-        fileUrl: '', // In production, upload to cloud storage
-        fileName: file.originalFilename || 'question-paper.pdf',
+        fileUrl: '',
+        fileName: file.name || 'question-paper.pdf',
         extractedText,
         questions,
         createdBy: new ObjectId(session.user.id),
@@ -92,14 +75,13 @@ export async function POST(request: NextRequest) {
         userId: new ObjectId(session.user.id),
         questionPaperId: new ObjectId(questionPaperId),
         answerSheetUrl: '',
-        answerSheetFileName: file.originalFilename || 'answer-sheet.pdf',
+        answerSheetFileName: file.name || 'answer-sheet.pdf',
         extractedText,
         status: 'pending',
         createdAt: new Date(),
         updatedAt: new Date(),
       });
 
-      // Trigger grading asynchronously
       gradeSubmission(result.insertedId.toString()).catch(console.error);
 
       return NextResponse.json({
@@ -129,56 +111,4 @@ async function gradeSubmission(submissionId: string) {
     );
 
     const qp = await questionPapers.findOne({ _id: submission.questionPaperId });
-    if (!qp) throw new Error('Question paper not found');
-
-    const { gradeAnswerSheet } = await import('@/lib/ai');
-    const questionResults = await gradeAnswerSheet(
-      qp.extractedText,
-      qp.questions,
-      submission.extractedText
-    );
-
-    const totalMarks = questionResults.reduce((sum, q) => sum + q.marksAllocated, 0);
-    const maxMarks = questionResults.reduce((sum, q) => sum + q.maxMarks, 0);
-    const percentage = maxMarks > 0 ? (totalMarks / maxMarks) * 100 : 0;
-
-    // Generate PDF report
-    const { generateGradingReportPDF } = await import('@/lib/pdf');
-    const pdfBytes = await generateGradingReportPDF(
-      'Student', // Will be replaced with actual name
-      qp.title,
-      questionResults,
-      totalMarks,
-      maxMarks,
-      percentage
-    );
-
-    // In production, upload PDF to cloud storage and save URL
-    const reportPdfUrl = ''; // placeholder
-
-    await gradingResults.insertOne({
-      submissionId: submission._id,
-      userId: submission.userId,
-      questionPaperId: submission.questionPaperId,
-      questionResults,
-      totalMarks,
-      maxMarks,
-      percentage,
-      reportPdfUrl,
-      createdAt: new Date(),
-    });
-
-    await submissions.updateOne(
-      { _id: submission._id },
-      { $set: { status: 'completed', updatedAt: new Date() } }
-    );
-  } catch (error) {
-    console.error('Grading error:', error);
-    const { db } = await connectToDatabase();
-    const { submissions } = getCollections(db);
-    await submissions.updateOne(
-      { _id: new ObjectId(submissionId) },
-      { $set: { status: 'failed', updatedAt: new Date() } }
-    );
-  }
-}
+    if (!qp) throw new
